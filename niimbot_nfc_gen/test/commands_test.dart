@@ -56,7 +56,11 @@ void main() {
 
     test('an explicit 0x0A is an ACK', () {
       expect(isAck(bytes([0x0a])), isTrue);
-      expect(isAck(bytes([0x8a])), isTrue, reason: 'only the low nibble matters');
+      expect(
+        isAck(bytes([0x8a])),
+        isTrue,
+        reason: 'only the low nibble matters',
+      );
       expect(describeAck(bytes([0x0a])), 'ACK');
     });
 
@@ -81,6 +85,13 @@ void main() {
 
     test('a 16-byte READ response carries no ACK nibble', () {
       expect(describeAck(bytes(List.filled(16, 0xaa))), 'no ACK/NAK');
+    });
+
+    test('PWD_AUTH accepts only the exact two-byte PACK', () {
+      expect(isExpectedPack(bytes([0x55, 0x55]), [0x55, 0x55]), isTrue);
+      expect(isExpectedPack(bytes([0x00, 0x00]), [0x55, 0x55]), isFalse);
+      expect(isExpectedPack(Uint8List(0), [0x55, 0x55]), isFalse);
+      expect(isExpectedPack(bytes([0x55]), [0x55, 0x55]), isFalse);
     });
   });
 
@@ -121,7 +132,7 @@ void main() {
 
     test('an NTAG213 reports 45 pages, not the 16 Android claims', () {
       // Android's MifareInfo.fromUltralight reports 0x0F + 1 == 16 for every
-      // NTAG21x. GET_VERSION is the only trustworthy source.
+      // NTAG21x. Use GET_VERSION first and a validated CC page as fallback.
       const uid = [1, 2, 3, 4, 5, 6, 7];
       expect(TagInfo(uid: bytes(uid), pageCount: 45).tagType, TagType.ntag213);
       expect(TagInfo(uid: bytes(uid), pageCount: 16).tagType, isNull);
@@ -129,8 +140,34 @@ void main() {
     });
   });
 
+  test('CC size bytes identify only supported NTAG21x types', () {
+    expect(
+      tagTypeFromCapabilityContainer(bytes([0xe1, 0x10, 0x12, 0x00])),
+      TagType.ntag213,
+    );
+    expect(
+      tagTypeFromCapabilityContainer(bytes([0xe1, 0x10, 0x3e, 0x00])),
+      TagType.ntag215,
+    );
+    expect(
+      tagTypeFromCapabilityContainer(bytes([0xe1, 0x10, 0x6d, 0x00])),
+      TagType.ntag216,
+    );
+    expect(
+      tagTypeFromCapabilityContainer(bytes([0xe1, 0x10, 0x00, 0x00])),
+      isNull,
+    );
+    expect(
+      tagTypeFromCapabilityContainer(bytes([0x00, 0x10, 0x12, 0x00])),
+      isNull,
+    );
+  });
+
   test('formatHex is upper case and space separated', () {
-    expect(formatHex([0xa2, 0x05, 0x74, 0x2f, 0xc7, 0x63]), 'A2 05 74 2F C7 63');
+    expect(
+      formatHex([0xa2, 0x05, 0x74, 0x2f, 0xc7, 0x63]),
+      'A2 05 74 2F C7 63',
+    );
     expect(formatHex([0x00, 0x0f]), '00 0F');
     expect(formatHex([]), '');
   });

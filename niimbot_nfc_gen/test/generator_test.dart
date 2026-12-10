@@ -45,4 +45,34 @@ void main() {
       );
     }
   });
+
+  test('extended roll parameters round-trip without guessing binary fields', () async {
+    final result = await generateTagFile(
+      GenerateInput(
+        mediaType: 1,
+        widthMm: 35,
+        heightMm: 25,
+        gapMm: 3,
+        nominalQuantity: 570,
+        uid: '1D:EC:94:C7:29:10:80',
+        serial: 'PD0IC04369000002',
+        barcode: '120426277',
+        density: 10,
+        tailHeight: 0,
+        colorLevel: 1,
+        lightAdmittingLevel: 3,
+      ),
+    );
+
+    final decoded = decodePayload(result.bytes.sublist(20, 140));
+    final params = payloadToParameters(result.bytes.sublist(20, 140));
+    expect(params.density, 10);
+    expect(params.tailHeight, 0);
+    expect(params.colorLevel, 1);
+    expect(params.lightAdmittingLevel, 3);
+    expect(params.usageLimit, 684);
+    expect(String.fromCharCodes(decoded.fixed.sublist(8, 24)),
+        'PD0IC04369000002');
+    expect(String.fromCharCodes(decoded.fixed.sublist(32, 41)), '120426277');
+  });
 }

@@ -21,9 +21,23 @@ class FakeTag implements TagSession {
   /// Pages whose read fails outright.
   final Set<int> unreadable = {};
 
+  /// Pages that require PWD_AUTH before READ, as with PROT=1.
+  final Set<int> protectedReads = {};
+
   /// The tag's real password. Null means the tag is unprotected: writes always
   /// work and PWD_AUTH always NAKs, which is how real hardware behaves.
   List<int>? password;
+
+  /// Configurable PACK response for regression tests. Two arbitrary bytes are
+  /// valid; empty, short and long responses are not.
+  List<int>? authResponse;
+
+  /// Models a blank chip whose PWD/PACK become the newly written values while
+  /// its AUTH0 configuration still allows unauthenticated writes.
+  bool updateAuthenticationOnWrite = false;
+
+  /// Simulates a failed final PWD_AUTH verification without rejecting writes.
+  bool rejectAuthentication = false;
 
   /// True once a PWD_AUTH has succeeded. Writes are refused until then.
   bool _unlocked = false;
@@ -69,18 +83,22 @@ class FakeTag implements TagSession {
         _pendingRead = null;
         final candidate = command.sublist(1, 5);
         authAttempts.add(candidate);
+        if (rejectAuthentication) throw _nak();
         // An unprotected tag NAKs this too, which is why the runner probes
         // with a write before it ever tries to authenticate.
         if (password == null) throw _nak();
         if (!_same(candidate, password!)) throw _nak();
         _unlocked = true;
-        return bytes([0x00, 0x00]); // PACK
+        return bytes(authResponse ?? [0x00, 0x00]); // PACK
 
       case 0x30: // READ
         final page = command[1];
         commands.add('READ $page');
         _pendingRead = page;
-        if (unreadable.contains(page)) throw _nak();
+        if (unreadable.contains(page) ||
+            (protectedReads.contains(page) && !_unlocked)) {
+          throw _nak();
+        }
         return bytes(corruptOnRead[page] ?? List.filled(16, 0x00));
 
       case 0xa2: // WRITE
@@ -93,6 +111,14 @@ class FakeTag implements TagSession {
         if (rejectWrites.contains(page)) throw _nak();
         writes.add(page);
         writtenBytes[page] = command.sublist(2, 6);
+        final spec = getTagTypeSpec(tag.tagType ?? TagType.ntag213);
+        if (updateAuthenticationOnWrite && page == spec.passwordPage) {
+          password = command.sublist(2, 6);
+          _unlocked = true; // AUTH0 still permits the following PACK write.
+        }
+        if (updateAuthenticationOnWrite && page == spec.packPage) {
+          authResponse = command.sublist(2, 4);
+        }
         return Uint8List(0); // Android swallows the ACK
 
       default:
@@ -127,6 +153,11 @@ class FakeTag implements TagSession {
 /// The real NTAG213 plan, so the tests exercise the production layout.
 List<PagePlan> ntag213Plan() => buildWritePlan(Uint8List(180), TagType.ntag213);
 
+List<int> readResponse(List<int> firstFour) => [
+  ...firstFour,
+  ...List<int>.filled(12, 0),
+];
+
 /// Pages the tag is expected to reject on real NTAG213 hardware.
 const hardwareRejected = {43, 44};
 
@@ -135,13 +166,12 @@ Future<WriteReport> runProtected(
   FakeTag tag, {
   List<int> entered = const [],
   bool autoTry = true,
-}) =>
-    WriteRunner.run(
-      tag,
-      ntag213Plan(),
-      password: entered,
-      autoTryKnownPasswords: autoTry,
-    );
+}) => WriteRunner.run(
+  tag,
+  ntag213Plan(),
+  password: entered,
+  autoTryKnownPasswords: autoTry,
+);
 
 void main() {
   group('happy path', () {
@@ -183,6 +213,182 @@ void main() {
     });
   });
 
+  group('hidden password and PACK verification', () {
+    List<PagePlan> realAuthenticationPlan() {
+      final memory = Uint8List(180);
+      memory.setRange(172, 178, [0x12, 0x34, 0x56, 0x78, 0x55, 0x55]);
+      return buildWritePlan(memory, TagType.ntag213);
+    }
+
+    test(
+      'zero PWD/PACK readback is confirmed by one target PWD_AUTH',
+      () async {
+        final tag = FakeTag()..updateAuthenticationOnWrite = true;
+
+        final report = await WriteRunner.run(tag, realAuthenticationPlan());
+
+        expect(report.isFullyWritten, isTrue);
+        expect(report.writtenCount, 34);
+        expect(report.mismatchedCount, 0);
+        expect(report.warnings, isEmpty);
+        expect(tag.authAttempts, [
+          [0x12, 0x34, 0x56, 0x78],
+        ]);
+      },
+    );
+
+    test('failed target authentication keeps both pages unconfirmed', () async {
+      final tag = FakeTag()
+        ..updateAuthenticationOnWrite = true
+        ..rejectAuthentication = true;
+
+      final report = await WriteRunner.run(tag, realAuthenticationPlan());
+
+      expect(report.isSuccess, isTrue);
+      expect(report.isFullyWritten, isFalse);
+      expect(report.writtenCount, 32);
+      expect(report.mismatchedCount, 2);
+      expect(tag.authAttempts, hasLength(1));
+      expect(report.warnings, [
+        'data mismatch in page 43',
+        'data mismatch in page 44',
+      ]);
+    });
+  });
+
+  group('NTAG215 and NTAG216 hidden password/PACK verification', () {
+    for (final type in [TagType.ntag215, TagType.ntag216]) {
+      test(
+        '$type writes and verifies its variant-specific config pages',
+        () async {
+          final spec = getTagTypeSpec(type);
+          final memory = Uint8List(spec.pages * 4);
+          memory.setRange(spec.passwordPage * 4, spec.passwordPage * 4 + 6, [
+            0x12,
+            0x34,
+            0x56,
+            0x78,
+            0x55,
+            0x55,
+          ]);
+          final tag = FakeTag()
+            ..tag = TagInfo(
+              uid: bytes([1, 2, 3, 4, 5, 6, 7]),
+              pageCount: spec.pages,
+            )
+            ..updateAuthenticationOnWrite = true;
+
+          final report = await WriteRunner.run(
+            tag,
+            buildWritePlan(memory, type),
+            type: type,
+          );
+
+          expect(report.isFullyWritten, isTrue);
+          expect(report.writtenCount, 34);
+          expect(report.mismatchedCount, 0);
+          expect(tag.commands.take(2), [
+            'READ 2',
+            'READ ${spec.configPage - 1}',
+          ]);
+          expect(tag.writes.sublist(30), [
+            spec.configPage,
+            spec.configPage + 1,
+            spec.passwordPage,
+            spec.packPage,
+          ]);
+          expect(tag.writtenBytes[spec.passwordPage], [0x12, 0x34, 0x56, 0x78]);
+          expect(tag.writtenBytes[spec.packPage], [0x55, 0x55, 0, 0]);
+          expect(tag.authAttempts, [
+            [0x12, 0x34, 0x56, 0x78],
+          ]);
+        },
+      );
+    }
+  });
+
+  group('permanent lock-bit preflight', () {
+    test('the genuine roll lock map stops before any write', () async {
+      final tag = FakeTag()
+        ..corruptOnRead[2] = readResponse([0xd1, 0xc0, 0x80, 0xff])
+        ..corruptOnRead[40] = readResponse([0xff, 0x03, 0x00, 0xbd]);
+
+      final report = await WriteRunner.run(tag, ntag213Plan());
+
+      expect(report.isSuccess, isFalse);
+      expect(report.fatalError, contains('7–34'));
+      expect(report.fatalError, contains('Nothing was written'));
+      expect(report.fatalError, contains('cannot be bypassed'));
+      expect(report.permanentLockProtection, isTrue);
+      expect(tag.writes, isEmpty);
+      expect(tag.authAttempts, isEmpty);
+      expect(
+        report.outcomes.every((o) => o.status == PageStatus.notWritten),
+        isTrue,
+      );
+    });
+
+    test(
+      'a protected lock-page read authenticates once and still writes nothing',
+      () async {
+        final tag = FakeTag()
+          ..password = [0x12, 0x34, 0x56, 0x78]
+          ..protectedReads.add(40)
+          ..corruptOnRead[2] = readResponse([0xd1, 0xc0, 0x80, 0xff])
+          ..corruptOnRead[40] = readResponse([0xff, 0x03, 0x00, 0xbd]);
+
+        final report = await runProtected(
+          tag,
+          entered: [0x12, 0x34, 0x56, 0x78],
+          autoTry: false,
+        );
+
+        expect(report.fatalError, contains('permanently locked'));
+        expect(tag.authAttempts, hasLength(1));
+        expect(tag.writes, isEmpty);
+      },
+    );
+
+    test(
+      'a failed lock-page authentication never reaches the probe write',
+      () async {
+        final tag = FakeTag()
+          ..password = [0x12, 0x34, 0x56, 0x78]
+          ..protectedReads.add(40);
+
+        final report = await runProtected(
+          tag,
+          entered: [0xde, 0xad, 0xbe, 0xef],
+          autoTry: false,
+        );
+
+        expect(report.fatalError, contains('Could not authenticate'));
+        expect(report.permanentLockProtection, isFalse);
+        expect(tag.authAttempts, hasLength(1));
+        expect(tag.writes, isEmpty);
+      },
+    );
+
+    test(
+      'an authenticated lock check reuses its session for an unlocked plan',
+      () async {
+        final tag = FakeTag()
+          ..password = [0x12, 0x34, 0x56, 0x78]
+          ..protectedReads.add(40);
+
+        final report = await runProtected(
+          tag,
+          entered: [0x12, 0x34, 0x56, 0x78],
+          autoTry: false,
+        );
+
+        expect(report.isFullyWritten, isTrue);
+        expect(tag.authAttempts, hasLength(1));
+        expect(tag.writes, ntag213Plan().map((p) => p.page).toList());
+      },
+    );
+  });
+
   group('the real hardware rejects pages 43 and 44', () {
     late FakeTag tag;
     late WriteReport report;
@@ -200,8 +406,8 @@ void main() {
     test('exactly two pages fail, with exactly the two warnings', () {
       expect(report.failedCount, 2);
       expect(report.warnings, [
-        'page 43 could not be written (protected)',
-        'page 44 could not be written (protected)',
+        'page 43 was rejected; its original bytes were kept',
+        'page 44 was rejected; its original bytes were kept',
       ]);
     });
 
@@ -227,7 +433,7 @@ void main() {
       final report = await WriteRunner.run(tag, ntag213Plan());
 
       expect(report.isSuccess, isFalse);
-      expect(report.fatalError, contains('password protected'));
+      expect(report.fatalError, contains('first write'));
       expect(report.writtenCount, 0);
       expect(tag.writes, isEmpty, reason: 'nothing attempted after the probe');
     });
@@ -242,7 +448,10 @@ void main() {
         report.outcomes.skip(1).every((o) => o.status == PageStatus.notWritten),
         isTrue,
       );
-      expect(report.warnings.first, 'page 5 could not be written (protected)');
+      expect(
+        report.warnings.first,
+        'page 5 was rejected; its original bytes were kept',
+      );
     });
 
     test('the probe page is written once, not twice', () async {
@@ -250,15 +459,14 @@ void main() {
       await WriteRunner.run(tag, ntag213Plan());
 
       expect(tag.writes.where((p) => p == 5).length, 1);
-      expect(tag.commands[0], 'WRITE 5');
+      expect(tag.commands.take(3), ['READ 2', 'READ 40', 'WRITE 5']);
     });
   });
 
   group('revive budget', () {
     test('a dead session is revived at most twice', () async {
       // Page 5 is left out on purpose: refusing it is the probe failure path.
-      final tag = FakeTag()
-        ..rejectWrites.addAll({6, 7, 8, 9, 10, 11, 12, 13});
+      final tag = FakeTag()..rejectWrites.addAll({6, 7, 8, 9, 10, 11, 12, 13});
       final report = await WriteRunner.run(tag, ntag213Plan());
 
       expect(tag.revives, WriteRunner.maxRevives);
@@ -270,8 +478,9 @@ void main() {
       final tag = FakeTag()..rejectWrites.addAll({6, 7, 8, 9, 10, 11, 12, 13});
       final report = await WriteRunner.run(tag, ntag213Plan());
 
-      final notWritten =
-          report.outcomes.where((o) => o.status == PageStatus.notWritten).length;
+      final notWritten = report.outcomes
+          .where((o) => o.status == PageStatus.notWritten)
+          .length;
       expect(notWritten, greaterThan(0));
     });
 
@@ -302,8 +511,11 @@ void main() {
       expect(report.fatalError, 'The tag was removed from the phone.');
       expect(report.fatalError, isNot(contains('password')));
       expect(tag.revives, 0);
-      expect(tag.authAttempts, isEmpty,
-          reason: 'a lost tag is not a wrong password');
+      expect(
+        tag.authAttempts,
+        isEmpty,
+        reason: 'a lost tag is not a wrong password',
+      );
     });
   });
 
@@ -318,7 +530,24 @@ void main() {
         ),
       ];
       // Bytes 1 and 2 differ on the tag, but the mask does not claim them.
-      tag.corruptOnRead[41] = [0x80, 0xaa, 0xbb, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      tag.corruptOnRead[41] = [
+        0x80,
+        0xaa,
+        0xbb,
+        0x11,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+      ];
 
       final report = await WriteRunner.run(tag, plan);
 
@@ -336,7 +565,24 @@ void main() {
         ),
       ];
       // The low nibble of byte 1 is ours and it is wrong; byte 2 is not ours.
-      tag.corruptOnRead[41] = [0x80, 0x0a, 0xbb, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      tag.corruptOnRead[41] = [
+        0x80,
+        0x0a,
+        0xbb,
+        0x11,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+      ];
 
       final report = await WriteRunner.run(tag, plan);
 
@@ -347,7 +593,11 @@ void main() {
     test('a differing masked byte is reported as a mismatch', () async {
       final tag = FakeTag();
       final plan = [
-        const PagePlan(page: 5, mask: [0xff, 0xff, 0xff, 0xff], value: [1, 2, 3, 4]),
+        const PagePlan(
+          page: 5,
+          mask: [0xff, 0xff, 0xff, 0xff],
+          value: [1, 2, 3, 4],
+        ),
       ];
       tag.corruptOnRead[5] = List.filled(16, 0);
 
@@ -361,7 +611,11 @@ void main() {
     test('a page that cannot be read back is reported as unverified', () async {
       final tag = FakeTag();
       final plan = [
-        const PagePlan(page: 5, mask: [0xff, 0xff, 0xff, 0xff], value: [1, 2, 3, 4]),
+        const PagePlan(
+          page: 5,
+          mask: [0xff, 0xff, 0xff, 0xff],
+          value: [1, 2, 3, 4],
+        ),
       ];
       tag.unreadable.add(5);
 
@@ -382,8 +636,11 @@ void main() {
         password: bytes([0xaa, 0xbb, 0xcc, 0xdd]),
       );
 
-      expect(tag.authAttempts, isEmpty,
-          reason: 'a refused WRITE is free, a refused PWD_AUTH is not');
+      expect(
+        tag.authAttempts,
+        isEmpty,
+        reason: 'a refused WRITE is free, a refused PWD_AUTH is not',
+      );
       expect(report.isSuccess, isTrue);
       expect(report.writtenCount, 34);
     });
@@ -392,9 +649,13 @@ void main() {
       final tag = FakeTag()..password = hexToBytes('FFFFFFFF');
       await WriteRunner.run(tag, ntag213Plan());
 
-      expect(tag.commands[0], 'WRITE 5',
-          reason: 'probe first, authenticate only if the probe is refused');
-      expect(tag.commands.indexOf('PWD_AUTH'), greaterThan(0));
+      final probeIndex = tag.commands.indexOf('WRITE 5');
+      expect(
+        probeIndex,
+        greaterThanOrEqualTo(0),
+        reason: 'probe first, authenticate only if the probe is refused',
+      );
+      expect(tag.commands.indexOf('PWD_AUTH'), greaterThan(probeIndex));
     });
 
     test('the all-F password is tried first among the known ones', () async {
@@ -405,20 +666,27 @@ void main() {
         [0xde, 0xad, 0xbe, 0xef], // the entered one
         [0xff, 0xff, 0xff, 0xff], // then the factory default
       ]);
+      expect(
+        tag.revives,
+        2,
+        reason: 'reselect after the probe NAK and after the rejected password',
+      );
     });
 
-    test('a rejected password falls through to the known ones, in order',
-        () async {
-      final tag = FakeTag()..password = hexToBytes('00000000');
-      await runProtected(tag, entered: bytes([0xde, 0xad, 0xbe, 0xef]));
+    test(
+      'a rejected password falls through to the known ones, in order',
+      () async {
+        final tag = FakeTag()..password = hexToBytes('00000000');
+        await runProtected(tag, entered: bytes([0xde, 0xad, 0xbe, 0xef]));
 
-      expect(tag.authAttempts, [
-        [0xde, 0xad, 0xbe, 0xef],
-        [0xff, 0xff, 0xff, 0xff],
-        [0x12, 0x34, 0x56, 0x78],
-        [0x00, 0x00, 0x00, 0x00],
-      ]);
-    });
+        expect(tag.authAttempts, [
+          [0xde, 0xad, 0xbe, 0xef],
+          [0xff, 0xff, 0xff, 0xff],
+          [0x12, 0x34, 0x56, 0x78],
+          [0x00, 0x00, 0x00, 0x00],
+        ]);
+      },
+    );
 
     test('it stops as soon as one candidate works', () async {
       final tag = FakeTag()..password = hexToBytes('12345678');
@@ -431,6 +699,24 @@ void main() {
       ]);
       expect(tag.authAttempts, isNot(contains([0x00, 0x00, 0x00, 0x00])));
     });
+
+    test(
+      'a failed reselect stops authentication before another attempt',
+      () async {
+        final tag = FakeTag()
+          ..password = hexToBytes('FFFFFFFF')
+          ..reviveError = const NfcException(
+            NfcErrorKind.removed,
+            'tag removed during reselect',
+          );
+        final report = await runProtected(tag, entered: hexToBytes('DEADBEEF'));
+
+        expect(tag.authAttempts, isEmpty);
+        expect(tag.writes, isEmpty);
+        expect(report.isSuccess, isFalse);
+        expect(report.fatalError, contains('removed'));
+      },
+    );
 
     test('no auto-try means only the entered password', () async {
       final tag = FakeTag()..password = hexToBytes('FFFFFFFF');
@@ -455,7 +741,7 @@ void main() {
 
       expect(tag.authAttempts.length, 1, reason: 'only what was allowed');
       expect(report.isSuccess, isFalse);
-      expect(report.fatalError, contains('password protected'));
+      expect(report.fatalError, contains('first write'));
       expect(report.writtenCount, 0);
     });
 
@@ -478,6 +764,27 @@ void main() {
       expect(lockedReport.warnings, openReport.warnings);
       expect(lockedReport.isSuccess, isTrue);
     });
+
+    for (final response in [
+      <int>[],
+      [0x55],
+      [0x55, 0x55, 0x00],
+    ]) {
+      test('rejects an invalid PACK of ${response.length} bytes', () async {
+        final tag = FakeTag()
+          ..password = hexToBytes('12345678')
+          ..authResponse = response;
+        final report = await runProtected(
+          tag,
+          entered: hexToBytes('12345678'),
+          autoTry: false,
+        );
+
+        expect(report.isSuccess, isFalse);
+        expect(tag.authAttempts.length, 1);
+        expect(tag.writes, isEmpty, reason: 'authentication never succeeded');
+      });
+    }
 
     test('a blank password is not sent to the tag', () async {
       final tag = FakeTag()..password = hexToBytes('FFFFFFFF');

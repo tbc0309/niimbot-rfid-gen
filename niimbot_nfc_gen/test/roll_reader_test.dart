@@ -17,14 +17,14 @@ Uint8List referenceImage() {
 /// The physical UID: bytes 0..2 and 4..7. Byte 3 is a BCC check byte, not part
 /// of the UID. This mirrors what NFCTag.id reports.
 Uint8List uidOf(Uint8List image) => Uint8List.fromList([
-      image[0],
-      image[1],
-      image[2],
-      image[4],
-      image[5],
-      image[6],
-      image[7],
-    ]);
+  image[0],
+  image[1],
+  image[2],
+  image[4],
+  image[5],
+  image[6],
+  image[7],
+]);
 
 /// A tag that answers READ from a byte image, the way hardware would.
 class FakeTag implements TagSession {
@@ -36,24 +36,52 @@ class FakeTag implements TagSession {
 
   /// When set, every read fails.
   final bool unreadable;
+  final bool requiresAuth;
+  final bool wrongPack;
+  bool authenticated = false;
+  int authAttempts = 0;
 
-  FakeTag._(this.image, this.pageCount, {this.unreadable = false})
-      : tag = TagInfo(
-          uid: uidOf(image),
-          pageCount: pageCount,
-        );
+  FakeTag._(
+    this.image,
+    this.pageCount, {
+    this.unreadable = false,
+    this.requiresAuth = false,
+    this.wrongPack = false,
+  }) : tag = TagInfo(uid: uidOf(image), pageCount: pageCount);
 
-  factory FakeTag.fromImage(Uint8List image,
-          {int? pageCount, bool unreadable = false}) =>
-      FakeTag._(image, pageCount, unreadable: unreadable);
+  factory FakeTag.fromImage(
+    Uint8List image, {
+    int? pageCount,
+    bool unreadable = false,
+    bool requiresAuth = false,
+    bool wrongPack = false,
+  }) => FakeTag._(
+    image,
+    pageCount,
+    unreadable: unreadable,
+    requiresAuth: requiresAuth,
+    wrongPack: wrongPack,
+  );
 
   final List<int> reads = [];
 
   @override
   Future<Uint8List> transceive(Uint8List command, {Duration? timeout}) async {
+    if (command[0] == 0x1b) {
+      authAttempts++;
+      if (command.length == 5 &&
+          command[1] == 0x12 &&
+          command[2] == 0x34 &&
+          command[3] == 0x56 &&
+          command[4] == 0x78) {
+        authenticated = true;
+        return Uint8List.fromList(wrongPack ? [0, 0] : [0x55, 0x55]);
+      }
+      throw const NfcException(NfcErrorKind.comms, 'authentication NAK');
+    }
     if (command[0] != 0x30) return Uint8List(0);
     reads.add(command[1]);
-    if (unreadable) {
+    if (unreadable || (requiresAuth && !authenticated)) {
       throw const NfcException(NfcErrorKind.comms, 'no response');
     }
     final page = command[1];
@@ -72,7 +100,9 @@ class FakeTag implements TagSession {
   }
 
   @override
-  Future<void> revive() async {}
+  Future<void> revive() async {
+    authenticated = false;
+  }
 
   @override
   Future<void> close() async {}
@@ -88,21 +118,26 @@ void main() {
       expect(payload, referenceImage().sublist(20, 140));
     });
 
-    test('reads every page in turn, keeping only the first four bytes',
-        () async {
-      final tag = FakeTag.fromImage(referenceImage(), pageCount: 45);
-      await readPages(tag, payloadStartPage, payloadPageCount);
+    test(
+      'reads every page in turn, keeping only the first four bytes',
+      () async {
+        final tag = FakeTag.fromImage(referenceImage(), pageCount: 45);
+        await readPages(tag, payloadStartPage, payloadPageCount);
 
-      // Regression: striding by four pages while keeping four bytes silently
-      // skipped pages 6, 7 and 8.
-      expect(tag.reads.length, payloadPageCount);
-      expect(tag.reads.first, 5);
-      expect(tag.reads.last, 34);
-    });
+        // Regression: striding by four pages while keeping four bytes silently
+        // skipped pages 6, 7 and 8.
+        expect(tag.reads.length, payloadPageCount);
+        expect(tag.reads.first, 5);
+        expect(tag.reads.last, 34);
+      },
+    );
 
     test('a tag that will not answer read reports it', () {
-      final tag = FakeTag.fromImage(referenceImage(),
-          pageCount: 45, unreadable: true);
+      final tag = FakeTag.fromImage(
+        referenceImage(),
+        pageCount: 45,
+        unreadable: true,
+      );
       expect(
         () => readPages(tag, payloadStartPage, payloadPageCount),
         throwsA(isA<NfcException>()),
@@ -151,6 +186,64 @@ void main() {
       expect(info.tagType, TagType.ntag213);
       expect(info.pageCount, 45);
     });
+
+    test(
+      'an unknown GET_VERSION response still decodes a valid payload',
+      () async {
+        final tag = FakeTag.fromImage(referenceImage());
+        final probe = await readRoll(tag);
+
+        expect(probe, isA<RollFound>());
+        final info = (probe as RollFound).info;
+        expect(info.tagType, isNull);
+        expect(info.pageCount, 0);
+        expect(info.barcode, '022824255');
+        expect(tag.reads.length, payloadPageCount);
+      },
+    );
+  });
+
+  group('password-protected genuine rolls', () {
+    test(
+      'authenticates once, verifies PACK, then reads all payload pages',
+      () async {
+        final tag = FakeTag.fromImage(
+          referenceImage(),
+          pageCount: 45,
+          requiresAuth: true,
+        );
+        final probe = await readRoll(tag);
+
+        expect(probe, isA<RollFound>());
+        expect(tag.authAttempts, 1);
+        expect(tag.reads.length, 31, reason: 'one refused read plus 30 pages');
+        expect(tag.reads.skip(1).toSet(), {for (var p = 5; p <= 34; p++) p});
+      },
+    );
+
+    test(
+      'a PACK mismatch stops immediately without password guessing',
+      () async {
+        final tag = FakeTag.fromImage(
+          referenceImage(),
+          pageCount: 45,
+          requiresAuth: true,
+          wrongPack: true,
+        );
+        final probe = await readRoll(tag);
+
+        expect(probe, isA<RollNotRecognised>());
+        expect((probe as RollNotRecognised).reason, contains('invalid PACK'));
+        expect(tag.authAttempts, 1);
+        expect(tag.reads.length, 1, reason: 'no payload read after bad PACK');
+      },
+    );
+
+    test('an unprotected tag costs no authentication attempts', () async {
+      final tag = FakeTag.fromImage(referenceImage(), pageCount: 45);
+      expect(await readRoll(tag), isA<RollFound>());
+      expect(tag.authAttempts, 0);
+    });
   });
 
   group('readRoll rejects what is not a roll tag', () {
@@ -173,14 +266,12 @@ void main() {
       expect(tag.reads, isEmpty, reason: 'no point reading a wrong tag');
     });
 
-    test('a tag with an unknown page count is rejected', () async {
-      final tag = FakeTag.fromImage(referenceImage());
-      expect(await readRoll(tag), isA<RollNotRecognised>());
-    });
-
     test('an unreadable tag says so, and blames no one', () async {
-      final tag = FakeTag.fromImage(referenceImage(),
-          pageCount: 45, unreadable: true);
+      final tag = FakeTag.fromImage(
+        referenceImage(),
+        pageCount: 45,
+        unreadable: true,
+      );
       final probe = await readRoll(tag);
 
       expect(probe, isA<RollNotRecognised>());
@@ -223,6 +314,185 @@ void main() {
       expect(info.isPrinted, isTrue);
       expect(info.rollsLeft, 110);
       expect(info.capacityLeft, 156);
+    });
+  });
+
+  group('complete raw backups', () {
+    test('a backup read returns every original byte', () async {
+      final image = referenceImage();
+      final tag = FakeTag.fromImage(image, pageCount: 45);
+      final probe = await readRoll(tag, backup: true);
+
+      expect(probe, isA<RollFound>());
+      final found = probe as RollFound;
+      expect(found.memory, image);
+      expect(found.backupError, isNull);
+      expect(
+        tag.reads.length,
+        75,
+        reason: '30 payload pages plus 45 raw pages',
+      );
+      expect(tag.authAttempts, 0);
+      expect(rollBackupFileName(found.info), '50x30mm_1DE1A193101080_dump.bin');
+    });
+
+    test('a protected backup uses the same single authentication', () async {
+      final tag = FakeTag.fromImage(
+        referenceImage(),
+        pageCount: 45,
+        requiresAuth: true,
+      );
+      final probe = await readRoll(tag, backup: true);
+
+      expect(probe, isA<RollFound>());
+      expect((probe as RollFound).memory, referenceImage());
+      expect(tag.authAttempts, 1);
+      expect(tag.reads.length, 76, reason: 'one refused read, then 75 pages');
+    });
+
+    test('a valid CC page replaces an unavailable GET_VERSION', () async {
+      final tag = FakeTag.fromImage(referenceImage());
+      final probe = await readRoll(tag, backup: true);
+
+      expect(probe, isA<RollFound>());
+      final found = probe as RollFound;
+      expect(found.info.tagType, TagType.ntag213);
+      expect(found.info.pageCount, 45);
+      expect(found.memory, referenceImage());
+      expect(found.backupError, isNull);
+      expect(
+        tag.reads.length,
+        76,
+        reason: '30 payload pages, one CC page, then 45 raw pages',
+      );
+    });
+
+    test('an unsupported CC value still decodes without a backup', () async {
+      final image = referenceImage()..[14] = 0;
+      final tag = FakeTag.fromImage(image);
+      final probe = await readRoll(tag, backup: true);
+
+      expect(probe, isA<RollFound>());
+      final found = probe as RollFound;
+      expect(found.info.tagType, isNull);
+      expect(found.memory, isNull);
+      expect(found.backupError, contains('CC page'));
+      expect(tag.reads.length, payloadPageCount + 1);
+    });
+
+    test('loading a valid dump reproduces its bytes and roll parameters', () {
+      final found = decodeRollBackup(referenceImage());
+
+      expect(found.memory, referenceImage());
+      expect(found.info.uid, uidOf(referenceImage()));
+      expect(found.info.tagType, TagType.ntag213);
+      expect(found.info.widthMm, 50);
+      expect(found.info.heightMm, 30);
+      expect(found.info.barcode, '022824255');
+    });
+
+    for (final type in [TagType.ntag215, TagType.ntag216]) {
+      Future<Uint8List> generatedImage() async => (await generateTagFile(
+        GenerateInput(
+          mediaType: 1,
+          widthMm: 20,
+          heightMm: 6,
+          gapMm: 6,
+          nominalQuantity: 830,
+          uid: '53C51168150001',
+          tagType: type,
+          serial: 'PK0IB30879000002',
+          barcode: '113026065',
+          density: 10,
+          colorLevel: 6,
+          lightAdmittingLevel: 5,
+        ),
+      )).bytes;
+
+      test(
+        '$type complete read and backup parsing preserve all bytes',
+        () async {
+          final image = await generatedImage();
+          final spec = getTagTypeSpec(type);
+          final tag = FakeTag.fromImage(image, pageCount: spec.pages);
+
+          final probe = await readRoll(tag, backup: true);
+
+          expect(probe, isA<RollFound>());
+          final found = probe as RollFound;
+          expect(found.memory, image);
+          expect(found.backupError, isNull);
+          expect(found.info.tagType, type);
+          expect(found.info.pageCount, spec.pages);
+          expect(found.info.serial, 'PK0IB30879000002');
+          expect(found.info.barcode, '113026065');
+          expect(tag.reads.length, payloadPageCount + spec.pages);
+          expect(decodeRollBackup(found.memory!).memory, image);
+        },
+      );
+
+      test(
+        '$type CC fallback reads a full backup without GET_VERSION',
+        () async {
+          final image = await generatedImage();
+          final spec = getTagTypeSpec(type);
+          final tag = FakeTag.fromImage(image);
+
+          final probe = await readRoll(tag, backup: true);
+
+          expect(probe, isA<RollFound>());
+          final found = probe as RollFound;
+          expect(found.info.tagType, type);
+          expect(found.info.pageCount, spec.pages);
+          expect(found.memory, image);
+          expect(
+            tag.reads.length,
+            payloadPageCount + 1 + spec.pages,
+            reason: 'payload, one CC page, then every physical page',
+          );
+        },
+      );
+    }
+
+    test('loading rejects a wrong length before parsing', () {
+      expect(
+        () => decodeRollBackup(Uint8List(179)),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            contains('180, 540 or 924'),
+          ),
+        ),
+      );
+    });
+
+    test('loading rejects a CC page that contradicts the file length', () {
+      final image = referenceImage()..[14] = 0x3e;
+      expect(
+        () => decodeRollBackup(image),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            contains('CC page'),
+          ),
+        ),
+      );
+    });
+
+    test('loading rejects invalid UID check bytes', () {
+      final image = referenceImage()..[3] ^= 1;
+      expect(
+        () => decodeRollBackup(image),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            contains('UID check bytes'),
+          ),
+        ),
+      );
     });
   });
 }
